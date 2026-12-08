@@ -66,3 +66,21 @@
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,RuntimeVisibleAnnotations
 
 -dontwarn com.dark.gguf_lib.GGUFNativeLib
+
+# Keep rules for newly added/restored classes and packages in update
+-keep class com.dark.gguf_lib.ContextInfo { *; }
+-keep class com.dark.gguf_lib.CharacterEngine { *; }
+-keep enum com.dark.gguf_lib.Mood { *; }
+-keep class com.dark.gguf_lib.Personality { *; }
+-keep class com.dark.gguf_lib.ControlVectorConfig { *; }
+-keep class com.dark.gguf_lib.toolcalling.** { *; }
+-keep class com.dark.gguf_lib.BitNetEngine { *; }
+-keep class com.dark.gguf_lib.BitNetEngine$* { *; }
+-keep interface com.dark.gguf_lib.BitNetHardwareProbe { *; }
+-keep class com.dark.gguf_lib.DefaultBitNetHardwareProbe { *; }
+-keep enum com.dark.gguf_lib.GgmlQuantType { *; }
+-keep class com.dark.gguf_lib.Edge0Bridge {
+    native <methods>;
+    public <methods>;
+}
+

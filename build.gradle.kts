@@ -16,10 +16,16 @@ android {
             cmake {
                 cppFlags("-std=c++17")
                 arguments("-DANDROID_STL=c++_shared",
+                          "-DBUILD_SHARED_LIBS=ON",
                           "-DLLAMA_BUILD_TESTS=OFF",
                           "-DLLAMA_BUILD_EXAMPLES=OFF",
                           "-DLLAMA_BUILD_TOOLS=OFF",
                           "-DLLAMA_BUILD_SERVER=OFF",
+                          "-DGGML_NATIVE=OFF",
+                          "-DGGML_BACKEND_DL=OFF",
+                          "-DGGML_CPU_ALL_VARIANTS=OFF",
+                          "-DGGML_LLAMAFILE=OFF",
+                          "-DGGML_CPU_REPACK=OFF",
                           "-Wno-deprecated",
                           "-Wno-dev")
                 abiFilters.addAll(listOf("arm64-v8a", "x86_64"))
@@ -61,4 +67,5 @@ android {
 dependencies {
     implementation("androidx.core:core-ktx:1.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
+    implementation("javax.inject:javax.inject:1")
 }

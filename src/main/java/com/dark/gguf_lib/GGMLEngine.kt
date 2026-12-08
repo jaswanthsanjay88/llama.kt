@@ -303,6 +303,7 @@ class GGMLEngine {
      */
     suspend fun unload() = withContext(Dispatchers.IO) {
         if (loaded) {
+            releaseVlmProjector()
             GGUFNativeLib.nativeRelease()
             loaded = false
         }
@@ -368,6 +369,22 @@ class GGMLEngine {
      *                 `[{"token": id_or_string, "bias": float}, ...]`.
      */
     fun setLogitBias(biasJson: String) = GGUFNativeLib.nativeSetLogitBias(biasJson)
+
+    /**
+     * Set a GBNF grammar to constrain sampling.
+     *
+     * @param gbnf The GBNF grammar string.
+     */
+    fun setGrammar(gbnf: String) {
+        GGUFNativeLib.nativeSetGrammar(gbnf)
+    }
+
+    /**
+     * Clear the current GBNF grammar constraint.
+     */
+    fun clearGrammar() {
+        GGUFNativeLib.nativeClearGrammar()
+    }
 
     /** Set the system prompt prepended to every chat. */
     fun setSystemPrompt(prompt: String) = GGUFNativeLib.nativeSetSystemPrompt(prompt)

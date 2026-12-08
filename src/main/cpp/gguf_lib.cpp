@@ -5,6 +5,7 @@
 #include <jni.h>
 #include <string>
 #include <vector>
+#include <dlfcn.h>
 #include <algorithm>
 #include <atomic>
 #include <mutex>
@@ -38,8 +39,31 @@
 #include "error_tracker.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "bitnet_lut.h"
+#include "edge0_provider.h"
 
 #include <nlohmann/json.hpp>
+
+// Local compat helpers for raw llama_batch manipulation after upstream common_batch wrapper migration.
+static inline void common_batch_clear(struct llama_batch & batch) {
+    batch.n_tokens = 0;
+}
+
+static inline void common_batch_add(
+        struct llama_batch & batch,
+        llama_token id,
+        llama_pos pos,
+        const std::vector<llama_seq_id> & seq_ids,
+        bool logits) {
+    batch.token   [batch.n_tokens] = id;
+    batch.pos     [batch.n_tokens] = pos;
+    batch.n_seq_id[batch.n_tokens] = static_cast<int32_t>(seq_ids.size());
+    for (size_t i = 0; i < seq_ids.size(); ++i) {
+        batch.seq_id[batch.n_tokens][i] = seq_ids[i];
+    }
+    batch.logits  [batch.n_tokens] = logits;
+    batch.n_tokens++;
+}
 
 #define TAG "gguf_lib"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  TAG, __VA_ARGS__)
@@ -72,6 +96,8 @@ static std::once_flag g_backend_init_flag;
 static void ensure_backend_init() {
     std::call_once(g_backend_init_flag, [] {
         llama_log_set(llama_android_log_callback, nullptr);
+        // Statically linked CPU backends don't require manual variant scanning.
+        // KleidiAI will handle safe runtime dispatch internally.
         llama_backend_init();
 
         // ggml's static-link build only auto-registers CPU. With GGML_BACKEND_DL=OFF
@@ -301,6 +327,7 @@ static bool ensure_embed_callback_methods(JNIEnv * env, jobject callback) {
 // the cancel_flag is the only field touched outside the mutex (atomic).
 static struct {
     llama_model    * model   = nullptr;
+    FILE           * model_file = nullptr;
     llama_context  * ctx     = nullptr;
     common_sampler * sampler = nullptr;
 
@@ -358,6 +385,12 @@ static struct {
     bool auto_mode      = false;
     int  requested_mode = 1; // mirror of thread_mode prior to auto-derate
 } g_state;
+
+// VLM (Vision Language Model) state
+static struct {
+    mtmd_context * ctx = nullptr;
+    std::mutex     mutex;
+} g_vlm;
 
 static void kv_evict_streaming();
 
@@ -487,8 +520,24 @@ static ggml_threadpool_t build_threadpool(int n_threads,
     p.strict_cpu  = false;
     p.paused      = false;
 
-    return ggml_threadpool_new(&p);
+    ggml_backend_reg_t cpu_reg = ggml_backend_reg_by_name("CPU");
+    if (!cpu_reg) {
+        return nullptr;
+    }
+    auto * ggml_threadpool_new_fn = (decltype(ggml_threadpool_new) *) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_threadpool_new");
+    if (!ggml_threadpool_new_fn) {
+        return nullptr;
+    }
+    return ggml_threadpool_new_fn(&p);
 }
+
+static void safe_ggml_threadpool_free(ggml_threadpool_t pool) {
+    ggml_backend_reg_t cpu_reg = ggml_backend_reg_by_name("CPU");
+    if (!cpu_reg) return;
+    auto * fn = (decltype(ggml_threadpool_free) *) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_threadpool_free");
+    if (fn) fn(pool);
+}
+
 
 // mode: 0=power_saving, 1=balanced, 2=performance.
 //
@@ -504,8 +553,8 @@ static void apply_thread_mode(int mode) {
     // Detach + free old pools first. detach must precede free or llama_context
     // ends up with dangling pool pointers.
     if (g_state.ctx) llama_detach_threadpool(g_state.ctx);
-    if (g_state.threadpool)       { ggml_threadpool_free(g_state.threadpool);       g_state.threadpool = nullptr; }
-    if (g_state.threadpool_batch) { ggml_threadpool_free(g_state.threadpool_batch); g_state.threadpool_batch = nullptr; }
+    if (g_state.threadpool)       { safe_ggml_threadpool_free(g_state.threadpool);       g_state.threadpool = nullptr; }
+    if (g_state.threadpool_batch) { safe_ggml_threadpool_free(g_state.threadpool_batch); g_state.threadpool_batch = nullptr; }
 
     bool strict = cfg.pin_to_perf_cores || cfg.pin_to_eff_cores;
 
@@ -542,7 +591,13 @@ static void rebuild_sampler(bool force = true) {
         g_state.sampler = nullptr;
     }
     if (g_state.model) {
-        g_state.sampler = common_sampler_init(g_state.model, g_state.sampling_params);
+        try {
+            g_state.sampler = common_sampler_init(g_state.model, g_state.sampling_params);
+        } catch (const std::exception & e) {
+            LOGE("common_sampler_init threw: %s", e.what());
+        } catch (...) {
+            LOGE("common_sampler_init threw unknown exception");
+        }
     }
     g_sampler_needs_rebuild = false;
 }
@@ -552,8 +607,8 @@ static void mark_sampler_dirty() {
 }
 
 // Kotlin sometimes sends persona names ("Luna", "Nova") as the message role
-// for assistant turns. Chat templates only accept the four canonical roles,
-// so anything else is remapped to "assistant".
+// for assistant turns. Chat templates accept canonical roles: system, user, assistant, tool, developer.
+// Non-canonical personas are remapped to "assistant".
 static std::vector<common_chat_msg> parse_messages_json(const std::string & messages_json) {
     std::vector<common_chat_msg> msgs;
     try {
@@ -563,8 +618,47 @@ static std::vector<common_chat_msg> parse_messages_json(const std::string & mess
                 common_chat_msg cm;
                 cm.role    = msg.value("role", "user");
                 cm.content = msg.value("content", "");
+                if (msg.contains("reasoning_content")) {
+                    cm.reasoning_content = msg.value("reasoning_content", "");
+                }
+                if (msg.contains("name")) {
+                    cm.tool_name = msg.value("name", "");
+                }
+                if (msg.contains("tool_call_id")) {
+                    cm.tool_call_id = msg.value("tool_call_id", "");
+                }
+                if (msg.contains("tool_calls") && msg["tool_calls"].is_array()) {
+                    for (auto & tc_json : msg["tool_calls"]) {
+                        common_chat_tool_call tc;
+                        if (tc_json.contains("id")) {
+                            tc.id = tc_json.value("id", "");
+                        }
+                        if (tc_json.contains("function") && tc_json["function"].is_object()) {
+                            auto & fn = tc_json["function"];
+                            tc.name = fn.value("name", "");
+                            if (fn.contains("arguments")) {
+                                if (fn["arguments"].is_string()) {
+                                    tc.arguments = fn["arguments"].get<std::string>();
+                                } else {
+                                    tc.arguments = fn["arguments"].dump();
+                                }
+                            }
+                        } else {
+                            tc.name = tc_json.value("name", "");
+                            if (tc_json.contains("arguments")) {
+                                if (tc_json["arguments"].is_string()) {
+                                    tc.arguments = tc_json["arguments"].get<std::string>();
+                                } else {
+                                    tc.arguments = tc_json["arguments"].dump();
+                                }
+                            }
+                        }
+                        cm.tool_calls.push_back(tc);
+                    }
+                }
                 if (cm.role != "system" && cm.role != "user" &&
-                    cm.role != "assistant") {
+                    cm.role != "assistant" && cm.role != "tool" &&
+                    cm.role != "developer") {
                     cm.role = "assistant";
                 }
                 msgs.push_back(cm);
@@ -597,6 +691,26 @@ struct chat_template_result {
     std::vector<std::string> stops;
 };
 
+// Returns the prefilled opening thinking tag (e.g. "<think>\n") if the prompt ends with it,
+// trimmed of trailing whitespace. Jinja chat templates for reasoning models (e.g. Qwen 3, DeepSeek)
+// prefill "<think>\n" as part of the generation prompt so the model's output begins directly
+// with thinking tokens.
+static std::string get_prompt_thinking_tag(const std::string & prompt) {
+    if (prompt.empty()) return "";
+    size_t end = prompt.find_last_not_of(" \t\r\n");
+    if (end == std::string::npos || end < 6) return "";
+    if (end >= 6 && prompt.compare(end - 6, 7, "<think>") == 0) {
+        return "<think>\n";
+    }
+    if (end >= 6 && prompt.compare(end - 6, 7, "[THINK]") == 0) {
+        return "[THINK]\n";
+    }
+    if (end >= 10 && prompt.compare(end - 10, 11, "<reasoning>") == 0) {
+        return "<reasoning>\n";
+    }
+    return "";
+}
+
 // One-time best-effort init for the model's chat template. Cached state:
 //   * chat_templates set     → use the model's Jinja template
 //   * chat_templates null + tried → bare-prompt fallback (template was bad)
@@ -622,6 +736,47 @@ static void ensure_chat_templates_loaded() {
     }
 }
 
+static chat_template_result fallback_chat_template(const std::vector<common_chat_msg> & messages,
+                                                   bool add_generation_prompt) {
+    chat_template_result out;
+    bool has_im_start = false;
+    if (g_state.model) {
+        const llama_vocab * vocab = llama_model_get_vocab(g_state.model);
+        llama_token test_tok = -1;
+        if (vocab && llama_tokenize(vocab, "<|im_start|>", 12, &test_tok, 1, false, true) == 1 && test_tok >= 0) {
+            has_im_start = true;
+        }
+    }
+
+    if (has_im_start) {
+        std::string prompt;
+        for (auto & msg : messages) {
+            prompt += "<|im_start|>" + msg.role + "\n" + msg.content + "<|im_end|>\n";
+        }
+        if (add_generation_prompt) {
+            prompt += "<|im_start|>assistant\n";
+        }
+        out.prompt = prompt;
+        out.stops  = {"<|im_end|>", "<|im_start|>", "<|endoftext|>", "\n<|im_start|>"};
+        out.stops.insert(out.stops.end(), COMMON_STOP_STRINGS.begin(), COMMON_STOP_STRINGS.end());
+        return out;
+    }
+
+    // Generic bare prompt fallback
+    std::string prompt;
+    for (auto & msg : messages) {
+        if (msg.role == "system")         prompt += msg.content + "\n";
+        else if (msg.role == "user")      prompt += "User: " + msg.content + "\n";
+        else if (msg.role == "assistant") prompt += "Assistant: " + msg.content + "\n";
+        else if (msg.role == "tool")      prompt += "Tool (" + msg.tool_name + "): " + msg.content + "\n";
+    }
+    if (add_generation_prompt) prompt += "Assistant:";
+    out.prompt = prompt;
+    out.stops  = {"\nUser:", "\nuser:", "\n\nUser:"};
+    out.stops.insert(out.stops.end(), COMMON_STOP_STRINGS.begin(), COMMON_STOP_STRINGS.end());
+    return out;
+}
+
 static chat_template_result apply_chat_template(const std::vector<common_chat_msg> & messages,
                                                  bool add_generation_prompt = true) {
     chat_template_result out;
@@ -629,17 +784,7 @@ static chat_template_result apply_chat_template(const std::vector<common_chat_ms
     ensure_chat_templates_loaded();
 
     if (!g_state.chat_templates) {
-        std::string prompt;
-        for (auto & msg : messages) {
-            if (msg.role == "system")         prompt += msg.content + "\n";
-            else if (msg.role == "user")      prompt += "User: " + msg.content + "\n";
-            else if (msg.role == "assistant") prompt += "Assistant: " + msg.content + "\n";
-        }
-        if (add_generation_prompt) prompt += "Assistant:";
-        out.prompt = prompt;
-        out.stops  = {"\nUser:", "\nuser:", "\n\nUser:"};
-        out.stops.insert(out.stops.end(), COMMON_STOP_STRINGS.begin(), COMMON_STOP_STRINGS.end());
-        return out;
+        return fallback_chat_template(messages, add_generation_prompt);
     }
 
     common_chat_templates_inputs inputs;
@@ -648,11 +793,19 @@ static chat_template_result apply_chat_template(const std::vector<common_chat_ms
     inputs.use_jinja             = true;
     inputs.enable_thinking       = g_state.thinking_enabled;
 
-    auto result = common_chat_templates_apply(g_state.chat_templates.get(), inputs);
-    out.prompt = result.prompt;
-    out.stops  = result.additional_stops;
-    out.stops.insert(out.stops.end(), COMMON_STOP_STRINGS.begin(), COMMON_STOP_STRINGS.end());
-    return out;
+    try {
+        auto result = common_chat_templates_apply(g_state.chat_templates.get(), inputs);
+        out.prompt = result.prompt.str();
+        out.stops  = result.additional_stops;
+        out.stops.insert(out.stops.end(), COMMON_STOP_STRINGS.begin(), COMMON_STOP_STRINGS.end());
+        return out;
+    } catch (const std::exception & e) {
+        LOGE("common_chat_templates_apply Jinja error: %s — falling back to ChatML / bare prompt mode", e.what());
+    } catch (...) {
+        LOGE("common_chat_templates_apply unknown error — falling back to ChatML / bare prompt mode");
+    }
+
+    return fallback_chat_template(messages, add_generation_prompt);
 }
 
 // Two-phase antiprompt: STOP_FULL hits when a complete stop string lands in
@@ -826,13 +979,18 @@ struct token_batcher {
     JNIEnv *    env;
     jobject     callback;
     jmethodID   onToken;
+    size_t      emitted_tokens = 0;
 
     token_batcher(JNIEnv * e, jobject cb, jmethodID m)
         : env(e), callback(cb), onToken(m) { buf.reserve(256); }
 
     bool add(const char * text, size_t len) {
         buf.append(text, len);
-        return buf.size() >= g_token_batch_threshold ? flush() : true;
+        emitted_tokens++;
+        // Low latency for first few tokens: flush immediately so TTFT is instant (<500ms),
+        // then batch up to threshold (capped at 32 bytes) for smooth streaming without JNI lag.
+        size_t effective_threshold = emitted_tokens <= 4 ? 1 : std::min(g_token_batch_threshold, (size_t)32);
+        return buf.size() >= effective_threshold ? flush() : true;
     }
     bool add(const std::string & text) { return add(text.data(), text.size()); }
 
@@ -918,8 +1076,14 @@ static bool eval_tokens(const std::vector<llama_token> & tokens, int & n_past,
     }
 
     int total = (int)tokens.size();
-    for (size_t i = 0; i < tokens.size(); i += n_batch) {
-        int n_eval = std::min((int)(tokens.size() - i), n_batch);
+    int chunk_step = std::min(n_batch, 256);
+    for (size_t i = 0; i < tokens.size(); i += chunk_step) {
+        if (g_state.cancel_flag.load()) {
+            LOGI("Prompt evaluation cancelled before batch at %d/%d tokens", (int)i, total);
+            return false;
+        }
+
+        int n_eval = std::min((int)(tokens.size() - i), chunk_step);
 
         common_batch_clear(g_prompt_batch);
         for (int j = 0; j < n_eval; j++) {
@@ -1104,8 +1268,8 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeLoadModel(
 
     if (g_state.sampler) { common_sampler_free(g_state.sampler); g_state.sampler = nullptr; }
     if (g_state.ctx)     { llama_detach_threadpool(g_state.ctx); llama_free(g_state.ctx); g_state.ctx = nullptr; }
-    if (g_state.threadpool)       { ggml_threadpool_free(g_state.threadpool);       g_state.threadpool = nullptr; }
-    if (g_state.threadpool_batch) { ggml_threadpool_free(g_state.threadpool_batch); g_state.threadpool_batch = nullptr; }
+    if (g_state.threadpool)       { safe_ggml_threadpool_free(g_state.threadpool);       g_state.threadpool = nullptr; }
+    if (g_state.threadpool_batch) { safe_ggml_threadpool_free(g_state.threadpool_batch); g_state.threadpool_batch = nullptr; }
     if (g_state.model)   { llama_model_free(g_state.model); g_state.model = nullptr; }
     g_state.chat_templates.reset();
     g_chat_templates_tried = false;
@@ -1133,10 +1297,12 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeLoadModel(
          path_s.c_str(), nCtx, nThreads, nBatch, flashAttn, useMmap, useMlock);
 
     auto mparams = llama_model_default_params();
-    mparams.use_mmap  = (bool)useMmap;
-    mparams.use_mlock = (bool)useMlock;
-    g_state.use_mmap  = mparams.use_mmap;
-    g_state.use_mlock = mparams.use_mlock;
+    if ((bool)useMmap && (bool)useMlock) mparams.load_mode = LLAMA_LOAD_MODE_MMAP_MLOCK;
+    else if ((bool)useMmap) mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
+    else if ((bool)useMlock) mparams.load_mode = LLAMA_LOAD_MODE_MLOCK;
+    else mparams.load_mode = LLAMA_LOAD_MODE_NONE;
+    g_state.use_mmap  = (bool)useMmap;
+    g_state.use_mlock = (bool)useMlock;
 
     // Default n_gpu_layers is -1 (= all layers offloaded). On a UMA SoC like
     // Adreno 810 that's the wrong trade-off: weight-on-GPU forces every op
@@ -1145,7 +1311,21 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeLoadModel(
     // route only the *large* ops to GPU per-tensor.
     mparams.n_gpu_layers = 0;
 
-    g_state.model = llama_model_load_from_file(path_s.c_str(), mparams);
+    if (path_s.find("fd://") == 0) {
+        int fd = std::stoi(path_s.substr(5));
+        FILE * f = fdopen(fd, "rb");
+        if (f) {
+            g_state.model = llama_model_load_from_file_ptr(f, mparams);
+            if (g_state.model) {
+                g_state.model_file = f;
+            } else {
+                fclose(f);
+            }
+        }
+    } else {
+        g_state.model = llama_model_load_from_file(path_s.c_str(), mparams);
+    }
+    
     if (!g_state.model) {
         tn_error_set_last(TN_ERR_MODEL_LOAD, "ModelLoad",
             "llama_model_load_from_file returned null. Likely causes: corrupt or non-GGUF file, unsupported architecture, or out of memory.");
@@ -1159,15 +1339,16 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeLoadModel(
         tn_thread_config cfg = tn_thread_config_for_mode((tn_thread_mode)g_state.thread_mode);
         if (nThreads > 0) {
             cparams.n_threads       = nThreads;
-            cparams.n_threads_batch = nThreads;
+            cparams.n_threads_batch = std::max((int)nThreads, (int)cfg.n_threads_batch);
         } else {
             cparams.n_threads       = cfg.n_threads_generation;
             cparams.n_threads_batch = cfg.n_threads_batch;
         }
-        cparams.n_batch = nBatch > 0 ? nBatch : cfg.n_batch;
+        cparams.n_batch  = nBatch > 0 ? nBatch : cfg.n_batch;
+        cparams.n_ubatch = cparams.n_batch;
     }
 
-    if (flashAttn) cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cparams.flash_attn_type = flashAttn ? LLAMA_FLASH_ATTN_TYPE_AUTO : LLAMA_FLASH_ATTN_TYPE_DISABLED;
 
     // Auto-promote KV cache type for sub-1B models. The default "q8_0" is a
     // reasonable choice for 3B+ where saving ~50% of KV memory is worth the
@@ -1178,7 +1359,7 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeLoadModel(
     // an explicit user choice (e.g. q4_0 to fit a 7B on 8 GB) is respected.
     const uint64_t n_params = llama_model_n_params(g_state.model);
     auto auto_kv = [&](const std::string & s) -> std::string {
-        if (s == "q8_0" && n_params > 0 && n_params < 1200000000ULL) return "f16";
+        if (s == "q8_0" && n_params > 0 && n_params < 4000000000ULL) return "f16";
         return s;
     };
     std::string eff_k = auto_kv(cacheK_s);
@@ -1314,7 +1495,7 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeLoadModelFromFd(
     }
 
     char path[64];
-    snprintf(path, sizeof(path), "/proc/self/fd/%d", owned_fd);
+    snprintf(path, sizeof(path), "fd://%d", owned_fd);
 
     jstring jpath = env->NewStringUTF(path);
     jboolean result = Java_com_dark_gguf_1lib_GGUFNativeLib_nativeLoadModel(
@@ -1322,8 +1503,8 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeLoadModelFromFd(
         jCacheTypeK, jCacheTypeV, opOffload);
     env->DeleteLocalRef(jpath);
 
-    // Close our dup, not the caller's fd — Kotlin owns the original via PFD.
-    close(owned_fd);
+    // owned_fd is now owned by g_state.model_file (if successful) or was closed on failure.
+    // Do NOT close(owned_fd) here.
     return result;
 }
 
@@ -1454,7 +1635,12 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeGenerateStream(
 
     // check prompt fits in context window
     if (check_prompt_fits((int)tokens.size(), maxTokens) == -1) {
-        jstring jerr = env->NewStringUTF("Prompt exceeds context window");
+        int n_ctx = g_state.ctx ? (int)llama_n_ctx(g_state.ctx) : 0;
+        char err_msg[256];
+        snprintf(err_msg, sizeof(err_msg),
+                 "Prompt (%d tokens) exceeds context window (%d tokens). Try increasing Context Size in Model Settings or switching to Chat mode.",
+                 (int)tokens.size(), n_ctx);
+        jstring jerr = env->NewStringUTF(err_msg);
         env->CallVoidMethod(callback, g_onError, jerr);
         env->DeleteLocalRef(jerr);
         return JNI_FALSE;
@@ -1502,9 +1688,11 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeGenerateStream(
     jni_progress_ctx progress_ctx = { env, callback };
     if (!new_tokens.empty() && !eval_tokens(new_tokens, g_state.n_past,
                                              jni_eval_progress, &progress_ctx)) {
-        jstring jerr = env->NewStringUTF("Failed to evaluate prompt");
-        env->CallVoidMethod(callback, g_onError, jerr);
-        env->DeleteLocalRef(jerr);
+        if (!g_state.cancel_flag.load()) {
+            jstring jerr = env->NewStringUTF("Failed to evaluate prompt");
+            env->CallVoidMethod(callback, g_onError, jerr);
+            env->DeleteLocalRef(jerr);
+        }
         return JNI_FALSE;
     }
 
@@ -1521,6 +1709,14 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeGenerateStream(
     size_t sent_count = 0;
 
     token_batcher batcher(env, callback, g_onToken);
+
+    std::string prefilled_think = get_prompt_thinking_tag(tmpl_result.prompt);
+    if (!prefilled_think.empty()) {
+        batcher.add(prefilled_think.data(), prefilled_think.size());
+        batcher.flush();
+        generated_text.append(prefilled_think);
+        sent_count = prefilled_think.size();
+    }
 
     while (n_generated < maxTokens && !g_state.cancel_flag.load()) {
         if (!g_state.sampler) break;
@@ -1599,6 +1795,7 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeGenerateStream(
         if (llama_decode(g_state.ctx, sb) != 0) break;
         g_state.n_past++;
         n_generated++;
+        g_state.prev_prompt_tokens.push_back(id);
         auto ts4 = std::chrono::high_resolution_clock::now();
         g_state.last_decode_us += std::chrono::duration_cast<std::chrono::microseconds>(ts4 - ts3).count();
     }
@@ -1714,7 +1911,12 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeGenerateStreamMultiTurn(
 
     // check if prompt fits in context window
     if (check_prompt_fits((int)tokens.size(), maxTokens) == -1) {
-        jstring jerr = env->NewStringUTF("Prompt exceeds context window");
+        int n_ctx = g_state.ctx ? (int)llama_n_ctx(g_state.ctx) : 0;
+        char err_msg[256];
+        snprintf(err_msg, sizeof(err_msg),
+                 "Prompt (%d tokens) exceeds context window (%d tokens). Try increasing Context Size in Model Settings or switching to Chat mode.",
+                 (int)tokens.size(), n_ctx);
+        jstring jerr = env->NewStringUTF(err_msg);
         env->CallVoidMethod(callback, g_onError, jerr);
         env->DeleteLocalRef(jerr);
         return JNI_FALSE;
@@ -1763,25 +1965,12 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeGenerateStreamMultiTurn(
 
     // track system prompt token count on first full evaluation
     if (g_state.n_past == 0 && !messages.empty() && messages[0].role == "system") {
-        try {
-            auto sys_msgs = std::vector<common_chat_msg>{messages[0]};
-            auto sys_tmpl = apply_chat_template(sys_msgs, false);
-            auto sys_tokens = tokenize_string(sys_tmpl.prompt, true);
-            g_state.n_system_tokens = (int)sys_tokens.size();
-            LOGI("System prompt: %d tokens (protected during shifts)", g_state.n_system_tokens);
-        } catch (const std::exception & e) {
-            // Some chat templates (e.g. Qwen 3.5) require user messages —
-            // fall back to tokenizing raw system content
-            LOGW("Template failed for system-only count (%s), using raw tokenization", e.what());
-            auto sys_tokens = tokenize_string(messages[0].content, false);
-            g_state.n_system_tokens = (int)sys_tokens.size() + 4; // +4 for template overhead
-            LOGI("System prompt: ~%d tokens (estimated, protected during shifts)", g_state.n_system_tokens);
-        } catch (...) {
-            LOGW("Template failed for system-only count, using raw tokenization");
-            auto sys_tokens = tokenize_string(messages[0].content, false);
-            g_state.n_system_tokens = (int)sys_tokens.size() + 4;
-            LOGI("System prompt: ~%d tokens (estimated, protected during shifts)", g_state.n_system_tokens);
-        }
+        // We avoid calling apply_chat_template here because some templates (e.g. Qwen 3.5)
+        // throw C++ exceptions if there is no user message. Throwing exceptions in this JNI
+        // context crashes the process on Android if broken unwinders (like libpdfium) are loaded.
+        auto sys_tokens = tokenize_string(messages[0].content, false);
+        g_state.n_system_tokens = (int)sys_tokens.size() + 4; // +4 for template overhead
+        LOGI("System prompt: ~%d tokens (estimated, protected during shifts)", g_state.n_system_tokens);
     }
 
     rebuild_sampler();
@@ -1798,9 +1987,11 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeGenerateStreamMultiTurn(
     jni_progress_ctx mt_progress = { env, callback };
     if (!new_tokens.empty() && !eval_tokens(new_tokens, g_state.n_past,
                                              jni_eval_progress, &mt_progress)) {
-        jstring jerr = env->NewStringUTF("Failed to evaluate prompt");
-        env->CallVoidMethod(callback, g_onError, jerr);
-        env->DeleteLocalRef(jerr);
+        if (!g_state.cancel_flag.load()) {
+            jstring jerr = env->NewStringUTF("Failed to evaluate prompt");
+            env->CallVoidMethod(callback, g_onError, jerr);
+            env->DeleteLocalRef(jerr);
+        }
         return JNI_FALSE;
     }
 
@@ -1827,6 +2018,14 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeGenerateStreamMultiTurn(
     size_t sent_count = 0;
 
     token_batcher batcher(env, callback, g_onToken);
+
+    std::string prefilled_think = get_prompt_thinking_tag(tmpl_result.prompt);
+    if (!prefilled_think.empty()) {
+        batcher.add(prefilled_think.data(), prefilled_think.size());
+        batcher.flush();
+        generated_text.append(prefilled_think);
+        sent_count = prefilled_think.size();
+    }
 
     while (n_generated < maxTokens && !g_state.cancel_flag.load()) {
         if (!g_state.sampler) break;
@@ -1887,6 +2086,7 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeGenerateStreamMultiTurn(
         if (llama_decode(g_state.ctx, sb) != 0) break;
         g_state.n_past++;
         n_generated++;
+        g_state.prev_prompt_tokens.push_back(id);
         auto ts4 = std::chrono::high_resolution_clock::now();
         g_state.last_decode_us += std::chrono::duration_cast<std::chrono::microseconds>(ts4 - ts3).count();
     }
@@ -1956,17 +2156,22 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeRelease(JNIEnv *, jobject) {
         g_state.ctx = nullptr;
     }
     if (g_state.threadpool) {
-        ggml_threadpool_free(g_state.threadpool);
+        safe_ggml_threadpool_free(g_state.threadpool);
         g_state.threadpool = nullptr;
     }
     if (g_state.threadpool_batch) {
-        ggml_threadpool_free(g_state.threadpool_batch);
+        safe_ggml_threadpool_free(g_state.threadpool_batch);
         g_state.threadpool_batch = nullptr;
     }
     if (g_state.model) {
         llama_model_free(g_state.model);
         g_state.model = nullptr;
     }
+    if (g_state.model_file) {
+        fclose(g_state.model_file);
+        g_state.model_file = nullptr;
+    }
+
     g_state.chat_templates.reset();
     g_chat_templates_tried = false;
     g_state.n_past = 0;
@@ -1985,6 +2190,13 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeRelease(JNIEnv *, jobject) {
         llama_batch_free(g_single_batch);
         g_single_batch = {};
         g_single_batch_init = false;
+    }
+    {
+        std::lock_guard<std::mutex> vlm_lock(g_vlm.mutex);
+        if (g_vlm.ctx) {
+            mtmd_free(g_vlm.ctx);
+            g_vlm.ctx = nullptr;
+        }
     }
     LOGI("Model released");
 }
@@ -2020,6 +2232,14 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeGetModelInfo(JNIEnv * env, jobject) 
         }
         if (llama_model_meta_val_str(g_state.model, "general.file_type", buf, sizeof(buf)) > 0) {
             info["file_type"] = buf;
+        }
+
+        // Quantization type enum and canonical name
+        enum llama_ftype ftype = llama_model_ftype(g_state.model);
+        info["ftype"] = (int)ftype;
+        const char * ftype_name = llama_ftype_name(ftype);
+        if (ftype_name) {
+            info["ftype_name"] = ftype_name;
         }
 
         // Vocab info
@@ -2160,6 +2380,28 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeSetLogitBias(
     }
 }
 
+extern "C" JNIEXPORT void JNICALL
+Java_com_dark_gguf_1lib_GGUFNativeLib_nativeSetGrammar(
+        JNIEnv * env, jobject, jstring jgrammar) {
+    std::lock_guard<std::mutex> lock(g_state.gen_mutex);
+    if (!jgrammar) {
+        g_state.sampling_params.grammar = common_grammar();
+    } else {
+        const char * grammar_cstr = env->GetStringUTFChars(jgrammar, nullptr);
+        g_state.sampling_params.grammar = common_grammar(COMMON_GRAMMAR_TYPE_USER, grammar_cstr);
+        env->ReleaseStringUTFChars(jgrammar, grammar_cstr);
+    }
+    g_sampler_needs_rebuild = true;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_dark_gguf_1lib_GGUFNativeLib_nativeClearGrammar(
+        JNIEnv * env, jobject) {
+    std::lock_guard<std::mutex> lock(g_state.gen_mutex);
+    g_state.sampling_params.grammar = common_grammar();
+    g_sampler_needs_rebuild = true;
+}
+
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_dark_gguf_1lib_GGUFNativeLib_nativeGetStateSize(JNIEnv *, jobject) {
     if (!g_state.ctx) return 0;
@@ -2216,8 +2458,9 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeStateLoadFromFile(
 // Embedding engine: independent model + context. Runs in parallel with the
 // chat engine — its own mutex, no shared state.
 static struct {
-    llama_model   * model = nullptr;
-    llama_context * ctx   = nullptr;
+    llama_model   * model      = nullptr;
+    llama_context * ctx        = nullptr;
+    FILE          * model_file = nullptr;
     std::mutex      mutex;
 } g_embed;
 
@@ -2226,40 +2469,82 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeLoadEmbeddingModel(
         JNIEnv * env, jobject,
         jstring jpath, jint nThreads, jint nCtx) {
 
+    ensure_backend_init();
+
     std::lock_guard<std::mutex> lock(g_embed.mutex);
 
-    if (g_embed.ctx) { llama_free(g_embed.ctx); g_embed.ctx = nullptr; }
-    if (g_embed.model) { llama_model_free(g_embed.model); g_embed.model = nullptr; }
+    if (g_embed.ctx)        { llama_free(g_embed.ctx);             g_embed.ctx = nullptr; }
+    if (g_embed.model)      { llama_model_free(g_embed.model);     g_embed.model = nullptr; }
+    if (g_embed.model_file) { fclose(g_embed.model_file);          g_embed.model_file = nullptr; }
 
-    const char * path = env->GetStringUTFChars(jpath, nullptr);
+    const char * path_cstr = env->GetStringUTFChars(jpath, nullptr);
+    std::string path_s = path_cstr ? path_cstr : "";
+    if (path_cstr) env->ReleaseStringUTFChars(jpath, path_cstr);
+
+    if (path_s.empty()) {
+        LOGE("Embedding model path is empty");
+        return JNI_FALSE;
+    }
+
+    LOGI("Loading embedding model from: %s", path_s.c_str());
 
     auto mparams = llama_model_default_params();
-    mparams.use_mmap = true;
+    mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
+    mparams.n_gpu_layers = 0;
 
-    g_embed.model = llama_model_load_from_file(path, mparams);
-    env->ReleaseStringUTFChars(jpath, path);
+    try {
+        if (path_s.find("fd://") == 0) {
+            int fd = std::stoi(path_s.substr(5));
+            FILE * f = fdopen(fd, "rb");
+            if (f) {
+                g_embed.model = llama_model_load_from_file_ptr(f, mparams);
+                if (g_embed.model) {
+                    g_embed.model_file = f;
+                } else {
+                    fclose(f);
+                }
+            } else {
+                LOGE("Failed to open fd %d for embedding model", fd);
+            }
+        } else {
+            g_embed.model = llama_model_load_from_file(path_s.c_str(), mparams);
+        }
+    } catch (const std::exception & e) {
+        LOGE("Exception loading embedding model: %s", e.what());
+        g_embed.model = nullptr;
+    } catch (...) {
+        LOGE("Unknown exception loading embedding model");
+        g_embed.model = nullptr;
+    }
 
     if (!g_embed.model) {
-        LOGE("Failed to load embedding model");
+        LOGE("Failed to load embedding model from path: %s", path_s.c_str());
         return JNI_FALSE;
     }
 
     auto cparams = llama_context_default_params();
     cparams.n_ctx = nCtx > 0 ? nCtx : 512;
-    cparams.n_threads = nThreads > 0 ? nThreads : tn_thread_config_for_mode((tn_thread_mode)g_state.thread_mode).n_threads_batch;
+    cparams.n_threads = nThreads > 0 ? nThreads : 4;
     cparams.n_threads_batch = cparams.n_threads;
     cparams.n_batch = 512;
     cparams.embeddings = true;
 
-    g_embed.ctx = llama_init_from_model(g_embed.model, cparams);
+    try {
+        g_embed.ctx = llama_init_from_model(g_embed.model, cparams);
+    } catch (const std::exception & e) {
+        LOGE("Exception creating embedding context: %s", e.what());
+        g_embed.ctx = nullptr;
+    }
+
     if (!g_embed.ctx) {
         LOGE("Failed to create embedding context");
         llama_model_free(g_embed.model);
         g_embed.model = nullptr;
+        if (g_embed.model_file) { fclose(g_embed.model_file); g_embed.model_file = nullptr; }
         return JNI_FALSE;
     }
 
-    LOGI("Embedding model loaded (ctx=%d)", nCtx);
+    LOGI("Embedding model loaded successfully from %s (ctx=%d)", path_s.c_str(), nCtx);
     return JNI_TRUE;
 }
 
@@ -2294,6 +2579,11 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeEncodeText(
                            tokens.data(), tokens.size(), true, true);
     }
     tokens.resize(std::max(0, n));
+
+    // Clamp tokens to prevent SIGABRT in llama_decode (n_batch is hardcoded to 512 in load)
+    if (tokens.size() > 512) {
+        tokens.resize(512);
+    }
 
     if (tokens.empty()) {
         jstring jerr = env->NewStringUTF("Failed to tokenize text");
@@ -2374,17 +2664,27 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_dark_gguf_1lib_GGUFNativeLib_nativeReleaseEmbeddingModel(JNIEnv *, jobject) {
     std::lock_guard<std::mutex> lock(g_embed.mutex);
 
-    if (g_embed.ctx) { llama_free(g_embed.ctx); g_embed.ctx = nullptr; }
-    if (g_embed.model) { llama_model_free(g_embed.model); g_embed.model = nullptr; }
+    if (g_embed.ctx)        { llama_free(g_embed.ctx);             g_embed.ctx = nullptr; }
+    if (g_embed.model)      { llama_model_free(g_embed.model);     g_embed.model = nullptr; }
+    if (g_embed.model_file) { fclose(g_embed.model_file);          g_embed.model_file = nullptr; }
 
     LOGI("Embedding model released");
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_dark_gguf_1lib_GGUFNativeLib_nativeSupportsThinking(JNIEnv *, jobject) {
+    ensure_chat_templates_loaded();
     if (!g_state.chat_templates) return JNI_FALSE;
-    return common_chat_templates_support_enable_thinking(g_state.chat_templates.get())
-           ? JNI_TRUE : JNI_FALSE;
+    if (common_chat_templates_support_enable_thinking(g_state.chat_templates.get())) {
+        return JNI_TRUE;
+    }
+    std::string src = common_chat_templates_source(g_state.chat_templates.get());
+    if (src.find("enable_thinking") != std::string::npos ||
+        src.find("<think>") != std::string::npos ||
+        src.find("</think>") != std::string::npos) {
+        return JNI_TRUE;
+    }
+    return JNI_FALSE;
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -3201,6 +3501,7 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeListBackendsJson(JNIEnv * env, jobje
             case GGML_BACKEND_DEVICE_TYPE_GPU:   type_str = "gpu";   break;
             case GGML_BACKEND_DEVICE_TYPE_IGPU:  type_str = "igpu";  break;
             case GGML_BACKEND_DEVICE_TYPE_ACCEL: type_str = "accel"; break;
+            case GGML_BACKEND_DEVICE_TYPE_META:  type_str = "meta";  break;
         }
 
         devs.push_back({
@@ -3219,15 +3520,6 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeListBackendsJson(JNIEnv * env, jobje
     out["devices"]  = devs;
     return env->NewStringUTF(out.dump().c_str());
 }
-
-// VLM (Vision Language Model) state. The mtmd projector context binds n_threads
-// at init time; if the caller switches thread mode after loading, the projector
-// keeps the old count. Reload via releaseVlmProjector() + loadVlmProjector() to
-// pick up the new mode.
-static struct {
-    mtmd_context * ctx = nullptr;
-    std::mutex     mutex;
-} g_vlm;
 
 // imageMinTokens / imageMaxTokens (-1 = model default) cap the mmproj token
 // budget for the *overview* image. For LFM2-VL the per-tile count is a
@@ -4141,6 +4433,14 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeVlmGenerateStream(
 
     token_batcher batcher(env, callback, g_onToken);
 
+    std::string prefilled_think = get_prompt_thinking_tag(tmpl_result.prompt);
+    if (!prefilled_think.empty()) {
+        batcher.add(prefilled_think.data(), prefilled_think.size());
+        batcher.flush();
+        generated_text.append(prefilled_think);
+        sent_count = prefilled_think.size();
+    }
+
     while (n_generated < maxTokens && !g_state.cancel_flag.load()) {
         if (!g_state.sampler) break;
 
@@ -4193,6 +4493,7 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeVlmGenerateStream(
         if (llama_decode(g_state.ctx, sb) != 0) break;
         g_state.n_past++;
         n_generated++;
+        g_state.prev_prompt_tokens.push_back(id);
     }
 
     // Flush remaining tokens
@@ -4308,4 +4609,62 @@ Java_com_dark_gguf_1lib_GGUFNativeLib_nativeTextDigest(
 
     std::string out = text_digest::compress(text_str, query_str, opts);
     return env->NewStringUTF(out.c_str());
+}
+
+// ── BitNet 1.58-bit / LUT JNI Bridge ──────────────────────────────────────
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_dark_gguf_1lib_GGUFNativeLib_nativeBitNetIsSupported(JNIEnv *, jobject) {
+    return (jboolean)bitnet_has_neon_support();
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_dark_gguf_1lib_GGUFNativeLib_nativeBitNetGetInfo(JNIEnv * env, jobject) {
+    const char * info = bitnet_get_info_json();
+    return env->NewStringUTF(info ? info : "{}");
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_dark_gguf_1lib_GGUFNativeLib_nativeBitNetRunBenchmark(
+        JNIEnv * env, jobject,
+        jint k, jint m, jint iters, jint threads) {
+    const char * res = bitnet_run_benchmark((int)k, (int)m, (int)iters, (int)threads);
+    return env->NewStringUTF(res ? res : "{}");
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_dark_gguf_1lib_GGUFNativeLib_nativeBitNetCheckParity(
+        JNIEnv * env, jobject,
+        jint n, jbyteArray jweights, jfloatArray jactivations, jfloatArray joutDelta) {
+    if (n <= 0 || (n % BITNET_BLOCK_SIZE != 0)) {
+        return (jint)BITNET_ERR_UNALIGNED_SIZE;
+    }
+    if (!jweights || !jactivations) {
+        return (jint)BITNET_ERR_NULL_POINTER;
+    }
+    jsize w_len = env->GetArrayLength(jweights);
+    jsize a_len = env->GetArrayLength(jactivations);
+    int expected_bytes = (n / BITNET_BLOCK_SIZE) * sizeof(bitnet_block_i2_s);
+    if (w_len < expected_bytes || a_len < n) {
+        return (jint)BITNET_ERR_INVALID_ARGUMENT;
+    }
+
+    jbyte * w_ptr = env->GetByteArrayElements(jweights, nullptr);
+    jfloat * a_ptr = env->GetFloatArrayElements(jactivations, nullptr);
+
+    float s_scalar = 0.0f;
+    float s_neon = 0.0f;
+    float diff = 0.0f;
+
+    bitnet_status_t status = bitnet_parity_check(n, w_ptr, a_ptr, &s_scalar, &s_neon, &diff);
+
+    if (joutDelta && env->GetArrayLength(joutDelta) >= 3) {
+        jfloat delta_vals[3] = { s_scalar, s_neon, diff };
+        env->SetFloatArrayRegion(joutDelta, 0, 3, delta_vals);
+    }
+
+    env->ReleaseByteArrayElements(jweights, w_ptr, JNI_ABORT);
+    env->ReleaseFloatArrayElements(jactivations, a_ptr, JNI_ABORT);
+
+    return (jint)status;
 }

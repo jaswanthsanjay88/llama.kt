@@ -22,15 +22,29 @@ set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 # Do NOT add -fno-exceptions or -fno-rtti — gguf_lib.cpp has try/catch and
 # nlohmann::json needs RTTI.
 add_compile_options(
+    -finput-charset=UTF-8
+    -fexec-charset=UTF-8
+    -ffile-prefix-map=${CMAKE_SOURCE_DIR}=.
+    -ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=.
+    -ffile-prefix-map=${CMAKE_BINARY_DIR}=.
+    -fmacro-prefix-map=${CMAKE_SOURCE_DIR}=.
+    -fmacro-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=.
+    -fmacro-prefix-map=${CMAKE_BINARY_DIR}=.
+    -fdebug-prefix-map=${CMAKE_SOURCE_DIR}=.
+    -fdebug-prefix-map=${CMAKE_BINARY_DIR}=.
     -ffp-contract=fast
     -fno-math-errno
     -fno-signed-zeros
     -fno-trapping-math
-    -fvisibility=hidden
     -fomit-frame-pointer
     -ffunction-sections
     -fdata-sections
 )
+add_compile_options($<$<NOT:$<CONFIG:Debug>>:-flto=thin>)
+
+set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+set(CMAKE_C_VISIBILITY_PRESET hidden)
+set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 
 # Path to the upstream llama.cpp checkout. Update this if you relocate llama.cpp.
 set(LLAMA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp")
@@ -41,11 +55,12 @@ set(LLAMA_BUILD_TOOLS    OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_SERVER   OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_COMMON   ON  CACHE BOOL "" FORCE)
 set(LLAMA_OPENSSL        OFF CACHE BOOL "" FORCE)
-set(GGML_OPENMP          OFF CACHE BOOL "" FORCE)
-set(BUILD_SHARED_LIBS    OFF CACHE BOOL "" FORCE)
+set(GGML_OPENMP          ON  CACHE BOOL "" FORCE)
+set(BUILD_SHARED_LIBS    ON  CACHE BOOL "" FORCE)
 set(LLAMA_MULTIMODAL     ON  CACHE BOOL "" FORCE)
 set(GGML_CPU             ON  CACHE BOOL "" FORCE)
-set(GGML_LTO             ON  CACHE BOOL "" FORCE)
+set(GGML_LTO             OFF CACHE BOOL "" FORCE)
+set(GGML_CPU_REPACK      OFF CACHE BOOL "" FORCE)
 
 # GPU backend — Vulkan only.
 # Headers and libvulkan.so are bundled in the NDK sysroot, so it builds
@@ -66,10 +81,9 @@ set(GGML_LTO             ON  CACHE BOOL "" FORCE)
 set(GGML_VULKAN          OFF CACHE BOOL "" FORCE)
 
 if(ANDROID_ABI STREQUAL "arm64-v8a")
-    # Baseline armv8-a — KleidiAI dispatches dotprod/i8mm/SVE per-device at runtime.
-    # armv8.6-a as a global target caused SIGILL on Cortex-A76/A77 without i8mm.
-    set(GGML_CPU_ARM_ARCH "armv8-a" CACHE STRING "" FORCE)
+    # KleidiAI dispatches dotprod/i8mm/SVE per-device at runtime.
     set(GGML_CPU_KLEIDIAI ON CACHE BOOL "" FORCE)
+    set(GGML_CPU_ARM_ARCH "armv8.2-a+dotprod+fp16" CACHE STRING "" FORCE)
 else()
     set(GGML_CPU_KLEIDIAI OFF CACHE BOOL "" FORCE)
 endif()
@@ -77,20 +91,46 @@ endif()
 # --gc-sections          strip unreferenced functions/data
 # --icf=safe             merge identical code (only when addresses aren't taken)
 # -z,max-page-size=16384 16KB page size support for Android 15+
-set(CMAKE_SHARED_LINKER_FLAGS
-    "${CMAKE_SHARED_LINKER_FLAGS} -Wl,--gc-sections -Wl,--icf=safe -Wl,-z,max-page-size=16384")
+add_link_options(
+    -Wl,--gc-sections
+    -Wl,--icf=safe
+    -Wl,-Bsymbolic
+    -Wl,--exclude-libs,ALL
+    -Wl,-z,max-page-size=16384
+    -Wl,--build-id=none
+)
+add_link_options($<$<NOT:$<CONFIG:Debug>>:-flto=thin>)
+
+# ── Reproducible build: override git-derived values with fixed strings ──
+# llama.cpp's cmake/build-info.cmake and cmake/git-vars.cmake run git commands
+# that embed commit hashes, dates, and counts into the binary. These differ
+# between build environments (F-Droid vs local) and break reproducibility.
+set(BUILD_NUMBER       0         CACHE STRING "" FORCE)
+set(BUILD_COMMIT       "unknown" CACHE STRING "" FORCE)
+set(GIT_SHA1           "unknown" CACHE STRING "" FORCE)
+set(GIT_DATE           ""        CACHE STRING "" FORCE)
+set(GIT_COMMIT_SUBJECT ""        CACHE STRING "" FORCE)
 
 add_subdirectory(${LLAMA_DIR} ${CMAKE_CURRENT_BINARY_DIR}/llama)
+if (NOT TARGET cpp-httplib)
+    add_subdirectory(${LLAMA_DIR}/vendor/cpp-httplib ${CMAKE_CURRENT_BINARY_DIR}/cpp-httplib)
+endif()
+# Since BUILD_SHARED_LIBS is ON, internal llama.cpp / ggml shared libraries
+# must keep default ELF visibility so cross-library symbols (e.g. ggml_backend_window_*)
+# remain visible to libllama.so and libgguf_lib.so.
+foreach(_upstream_tgt IN ITEMS llama llama-common ggml ggml-base ggml-cpu)
+    if(TARGET ${_upstream_tgt})
+        set_target_properties(${_upstream_tgt} PROPERTIES
+            CXX_VISIBILITY_PRESET default
+            C_VISIBILITY_PRESET default)
+    endif()
+endforeach()
 
 set(RAG_INGEST_DIR ${CMAKE_CURRENT_SOURCE_DIR}/rag_ingest)
 set(PDFIUM_DIR     ${RAG_INGEST_DIR}/third_party/pdfium)
 
-add_library(pdfium SHARED IMPORTED)
-set_target_properties(pdfium PROPERTIES
-    IMPORTED_LOCATION ${PDFIUM_DIR}/${ANDROID_ABI}/libpdfium.so)
-
 set(MINIZ_SOURCES ${RAG_INGEST_DIR}/third_party/miniz/miniz.c)
-set_source_files_properties(${MINIZ_SOURCES} PROPERTIES LANGUAGE C)
+set_source_files_properties(${MINIZ_SOURCES} PROPERTIES LANGUAGE C COMPILE_FLAGS "-D_FILE_OFFSET_BITS=64 -Wno-\\#pragma-messages")
 
 set(RAG_INGEST_SOURCES
     ${RAG_INGEST_DIR}/rag_ingest.cpp
@@ -131,6 +171,8 @@ set(VLM_SOURCES
 add_library(${CMAKE_PROJECT_NAME} SHARED
     gguf_lib.cpp
     error_tracker.cpp
+    edge0_provider.cpp
+    bitnet/bitnet_lut.cpp
     ${LLAMA_DIR}/engine/tn-log.cpp
     ${LLAMA_DIR}/engine/thread-engine.cpp
     ${LLAMA_DIR}/engine/power-engine.cpp
@@ -149,16 +191,23 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     ${LLAMA_DIR}/engine
     ${LLAMA_DIR}/engine/vlm
     ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/bitnet
     ${RAG_INGEST_DIR}
     ${TEXT_DIGEST_DIR}
 )
 
 # -Wno-cast-qual silences vendored stb_image / miniaudio warnings used by VLM.
-target_compile_options(${CMAKE_PROJECT_NAME} PRIVATE -O3 -DNDEBUG -Wno-cast-qual)
+# -Wno-format silences the size_t/int64_t printf warnings in clip.cpp.
+target_compile_options(${CMAKE_PROJECT_NAME} PRIVATE -O3 -DNDEBUG -Wno-cast-qual -Wno-format)
+
+find_package(OpenMP QUIET)
+if (OpenMP_CXX_FOUND)
+    target_link_libraries(${CMAKE_PROJECT_NAME} OpenMP::OpenMP_CXX)
+endif()
 
 target_link_libraries(${CMAKE_PROJECT_NAME}
     llama
-    common
-    pdfium
+    llama-common
+    ${CMAKE_DL_LIBS}
     android
     log)
